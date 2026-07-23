@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""cbascii — watch a Chaturbate live stream as animated ASCII art in your terminal.
+
+Usage:
+  cbascii <room_name>              stream a room (needs an age-verified cookie, see below)
+  cbascii --url <m3u8-or-file>     render any HLS/video URL or local file
+  cbascii --demo                   animated test pattern, no network needed
+
+Chaturbate's API requires age verification for anonymous clients, so for real
+rooms pass the cookies from a verified browser session:
+
+  cbascii <room> --cookie 'sessionid=...'
+  export CBASCII_COOKIE='sessionid=...'   # or set once in your shell
+
+Requires ffmpeg (and ffprobe). Optional fallback: streamlink.
+"""
+
+import argparse
+import collections
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+RAMP = " .'`^\",:;Il!i><~+_-?][}{1)(|\\/tfjrxnuvczXYUJCLQ0OZmwqpdbkhao*#MW&8%B@$"
+UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+CELL_ASPECT = 0.5  # a terminal cell is ~half as wide as it is tall
+CUBE = (0, 95, 135, 175, 215, 255)  # xterm 256-color cube channel levels
+
+GRAY_TABLE = bytes(ord(RAMP[v * len(RAMP) // 256]) for v in range(256))
+QUANT = bytes(min(range(6), key=lambda i: abs(CUBE[i] - c)) for c in range(256))
+SGR_FG = tuple(f"\x1b[38;5;{i}m" for i in range(256))
+
+
+def fetch_json(url, cookie=None):
+    headers = {
+        "User-Agent": UA,
+        "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        return json.loads(e.read())  # API errors (e.g. the age gate) are JSON bodies
+
+
+def resolve_room(room, cookie):
+    api = f"https://chaturbate.com/api/chatvideocontext/{room}/"
+    data = None
+    try:
+        data = fetch_json(api, cookie)
+    except (urllib.error.URLError, json.JSONDecodeError, TimeoutError):
+        pass
+    if isinstance(data, dict):
+        if data.get("hls_source"):
+            return data["hls_source"]
+        if data.get("code") == "age-gate-required":
+            sys.exit(
+                "Chaturbate requires age verification for this client.\n"
+                "Pass cookies from a verified browser session:\n"
+                f"  cbascii {room} --cookie 'sessionid=YOUR_SESSION_ID'\n"
+                "or set CBASCII_COOKIE in your environment."
+            )
+        if "room_status" in data:
+            sys.exit(f"'{room}' has no public stream right now "
+                     f"(status: {data.get('room_status') or 'unknown'}).")
+    streamlink = shutil.which("streamlink")
+    if streamlink:
+        out = subprocess.run(
+            [streamlink, "--stream-url", f"https://chaturbate.com/{room}/", "best"],
+            capture_output=True, text=True,
+        )
+        if out.returncode == 0 and out.stdout.strip().startswith("http"):
+            return out.stdout.strip()
+    sys.exit(f"Couldn't resolve a stream for '{room}'. Is the room name right and online?")
+
+
+def pick_variant(master_url, want_w):
+    """Fetch an HLS master playlist once and pick the smallest variant that
+    still covers the terminal. The master URL's token is single-use (a second
+    fetch 403s), so never probe it — variant playlists are pollable."""
+    req = urllib.request.Request(master_url, headers={"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            base = resp.url
+            text = resp.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, TimeoutError) as e:
+        sys.exit(f"Couldn't fetch the stream playlist: {e}")
+    variants = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if not line.startswith("#EXT-X-STREAM-INF"):
+            continue
+        uri = next((x for x in lines[i + 1:] if x and not x.startswith("#")), None)
+        if not uri:
+            continue
+        m = re.search(r"RESOLUTION=(\d+)x(\d+)", line)
+        w, h = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+        variants.append((w, h, urllib.parse.urljoin(base, uri)))
+    if not variants:
+        return master_url, None  # already a media playlist
+    variants.sort()
+    for w, h, url in variants:
+        if w >= want_w:
+            return url, (w, h)
+    w, h, url = variants[-1]
+    return url, (w, h)
+
+
+def probe_dimensions(src):
+    cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0",
+           "-show_entries", "stream=width,height", "-of", "json"]
+    if src.startswith("http"):
+        cmd += ["-user_agent", UA]
+    cmd.append(src)
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        stream = json.loads(out.stdout)["streams"][0]
+        return int(stream["width"]), int(stream["height"])
+    except Exception:
+        return 1280, 720  # assume 16:9 if the probe fails
+
+
+def grid_size(cols, rows, vid_w, vid_h):
+    """Largest char grid that fits the terminal and preserves the video's aspect."""
+    aspect = vid_w / vid_h
+    w = cols
+    h = round(w / aspect * CELL_ASPECT)
+    if h > rows:
+        h = rows
+        w = min(cols, round(h * aspect / CELL_ASPECT))
+    return max(2, w), max(2, h)
+
+
+def ffmpeg_cmd(src, w, h, fps, color, demo):
+    cmd = ["ffmpeg", "-loglevel", "error", "-nostdin"]
+    if demo:
+        cmd += ["-re", "-f", "lavfi"]
+    elif src.startswith("http"):
+        cmd += ["-user_agent", UA]
+    cmd += [
+        "-i", src, "-an", "-sn",
+        "-vf", f"fps={fps},scale={w}:{h}:flags=area",
+        "-f", "rawvideo", "-pix_fmt", "rgb24" if color else "gray", "-",
+    ]
+    return cmd
+
+
+def read_exact(pipe, n):
+    buf = bytearray(n)
+    view = memoryview(buf)
+    got = 0
+    while got < n:
+        r = pipe.readinto(view[got:])
+        if not r:
+            return None
+        got += r
+    return bytes(buf)
+
+
+def render_gray(frame, w, h):
+    return "\x1b[H" + "\n".join(
+        frame[y * w:(y + 1) * w].translate(GRAY_TABLE).decode("ascii")
+        for y in range(h)
+    )
+
+
+def render_color(frame, w, h):
+    parts = ["\x1b[H"]
+    q, ramp, sgr, n = QUANT, RAMP, SGR_FG, len(RAMP)
+    last = -1
+    i = 0
+    for y in range(h):
+        if y:
+            parts.append("\n")
+        for _ in range(w):
+            r, g, b = frame[i], frame[i + 1], frame[i + 2]
+            i += 3
+            idx = 16 + 36 * q[r] + 6 * q[g] + q[b]
+            if idx != last:
+                parts.append(sgr[idx])
+                last = idx
+            parts.append(ramp[(r * 299 + g * 587 + b * 114) // 1000 * n // 256])
+    parts.append("\x1b[0m")
+    return "".join(parts)
+
+
+def stream(src, label, args, demo=False, dims=None):
+    out = sys.stdout
+    is_tty = out.isatty()
+    frames_left = args.frames
+    vid_w, vid_h = dims or probe_dimensions(src)
+    render = render_color if args.color else render_gray
+    bpp = 3 if args.color else 1
+    period = 1.0 / args.fps
+    # Live HLS arrives in bursts; buffer some frames and pace them ourselves,
+    # trading a little latency for smooth playback.
+    prebuffer = max(2, round(args.fps * args.buffer))
+    if frames_left is not None:
+        prebuffer = min(prebuffer, frames_left)
+    max_buffer = round(prebuffer * 2.5)
+
+    if is_tty:
+        out.write("\x1b[?1049h\x1b[?25l")
+    try:
+        while True:
+            cols, rows = shutil.get_terminal_size()
+            if args.width:
+                cols = min(cols, args.width)
+            w, h = grid_size(cols, rows - 1, vid_w, vid_h)
+            if is_tty:
+                out.write("\x1b[2J")
+            proc = subprocess.Popen(ffmpeg_cmd(src, w, h, args.fps, args.color, demo),
+                                    stdout=subprocess.PIPE)
+            frames = collections.deque()
+            eof = threading.Event()
+
+            def read_frames(pipe=proc.stdout, n=w * h * bpp, q=frames, eof=eof):
+                try:
+                    while True:
+                        f = read_exact(pipe, n)
+                        if f is None:
+                            return
+                        q.append(f)
+                        while len(q) > max_buffer:  # too far behind live; skip ahead
+                            q.popleft()
+                except Exception:
+                    pass
+                finally:
+                    eof.set()
+
+            threading.Thread(target=read_frames, daemon=True).start()
+
+            def buffer_until(n):
+                while len(frames) < n and not eof.is_set():
+                    if is_tty:
+                        out.write(f"\x1b[{h + 1};1H\x1b[0;2m {label}  "
+                                  f"buffering {len(frames)}/{n}\x1b[0m\x1b[K")
+                        out.flush()
+                    time.sleep(0.05)
+
+            resized = False
+            count = 0
+            buffer_until(prebuffer)
+            next_t = time.monotonic()
+            try:
+                while True:
+                    if not frames:
+                        if eof.is_set():
+                            err = proc.wait()
+                            if count == 0:
+                                sys.exit(f"ffmpeg produced no frames (exit {err}).")
+                            return "stream ended"
+                        buffer_until(prebuffer)  # underrun: refill, then resume
+                        next_t = time.monotonic()
+                        continue
+                    frame = frames.popleft()
+                    count += 1
+                    out.write(render(frame, w, h))
+                    out.write(f"\x1b[{h + 1};1H\x1b[0;2m {label}  {w}x{h}"
+                              f"  {args.fps}fps  #{count}  buf:{len(frames)}"
+                              f"\x1b[0m\x1b[K")
+                    out.flush()
+                    if frames_left is not None:
+                        frames_left -= 1
+                        if frames_left <= 0:
+                            return "done"
+                    if is_tty and shutil.get_terminal_size() != (cols, rows) \
+                            and not args.width:
+                        resized = True
+                        break
+                    next_t += period
+                    delay = next_t - time.monotonic()
+                    if delay > 0:
+                        time.sleep(delay)
+                    elif delay < -1.0:
+                        next_t = time.monotonic()  # far behind; reset the clock
+            finally:
+                proc.kill()
+                proc.wait()
+            if not resized:
+                return
+    finally:
+        if is_tty:
+            out.write("\x1b[0m\x1b[?25h\x1b[?1049l")
+            out.flush()
+
+
+def main():
+    p = argparse.ArgumentParser(
+        prog="cbascii",
+        description="Watch a Chaturbate live stream as animated ASCII art.",
+        epilog="For real rooms, pass cookies from an age-verified browser session "
+               "via --cookie or the CBASCII_COOKIE env var.",
+    )
+    p.add_argument("room", nargs="?", help="Chaturbate room name")
+    p.add_argument("--url", help="render a direct HLS/video URL or local file instead")
+    p.add_argument("--demo", action="store_true",
+                   help="render an animated test pattern (no network)")
+    p.add_argument("--color", action="store_true",
+                   help="256-color ASCII (default: grayscale)")
+    p.add_argument("--cookie", default=os.environ.get("CBASCII_COOKIE"),
+                   help="Cookie header for chaturbate.com, e.g. 'sessionid=...'")
+    p.add_argument("--fps", type=int, default=30,
+                   help="target frame rate (default 30; lower it if your "
+                        "terminal can't keep up)")
+    p.add_argument("--buffer", type=float, default=2.0, metavar="SEC",
+                   help="seconds of frames to buffer for smooth playback "
+                        "(default 2.0)")
+    p.add_argument("--width", type=int, help="max columns (default: terminal width)")
+    p.add_argument("--frames", type=int, help="exit after N frames (for testing)")
+    args = p.parse_args()
+
+    if sum(bool(x) for x in (args.room, args.url, args.demo)) != 1:
+        p.error("give exactly one of: a room name, --url, or --demo")
+    if not shutil.which("ffmpeg"):
+        sys.exit("ffmpeg not found — install it first (brew install ffmpeg).")
+
+    cols = shutil.get_terminal_size().columns
+    if args.width:
+        cols = min(cols, args.width)
+    want_w = cols * 2  # keep ~2 source pixels per char cell
+
+    demo = False
+    dims = None
+    if args.demo:
+        src, label, demo, dims = "testsrc2=size=1280x720:rate=30", "demo", True, (1280, 720)
+    elif args.url:
+        src, label = args.url, args.url.split("?")[0].rsplit("/", 1)[-1]
+        if ".m3u8" in args.url:
+            src, dims = pick_variant(args.url, want_w)
+    else:
+        master = resolve_room(args.room, args.cookie)
+        src, dims = pick_variant(master, want_w)
+        label = args.room
+
+    try:
+        result = stream(src, label, args, demo=demo, dims=dims)
+        if result == "stream ended":
+            print(f"{label}: stream ended.")
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
