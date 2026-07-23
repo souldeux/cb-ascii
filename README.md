@@ -9,6 +9,9 @@ cbascii --demo                       # animated test pattern, no network
 cbascii --url <m3u8-or-file>         # render any HLS URL or local video
 ```
 
+https://github.com/user-attachments/assets/c7f69db3-aad1-4d49-9e03-31e845b6f3c8
+
+
 ## Requirements
 
 - `ffmpeg` / `ffprobe` (`brew install ffmpeg`)
